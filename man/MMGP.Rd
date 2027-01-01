@@ -2,7 +2,7 @@
 % Please edit documentation in R/08.Cross_vadiation.R
 \name{MMGP}
 \alias{MMGP}
-\title{Cross Vadidation and Genomic Prediction Cross environments}
+\title{Multi-environment genomic cross-validation}
 \usage{
 MMGP(
   pheno,
@@ -28,7 +28,11 @@ MMGP(
   Obs = NULL,
   line_code = NULL,
   ms1 = NULL,
-  ms2 = NULL
+  ms2 = NULL,
+  pei_structure = "block",
+  searching_daps = NULL,
+  standardize_E = FALSE,
+  seed = NULL
 )
 }
 \arguments{
@@ -36,7 +40,7 @@ MMGP(
 observations or pre-processed, corrected values.}
 
 \item{geno}{Matrix (n x m) of genotypes for the training population:
-n lines with m markers.Genotypes should be coded -1, 0, 1.
+n lines with m markers.PEI accepts -1/0/1 or 0/1/2 dosage.
 Missing data are not allowed.}
 
 \item{env}{Data.frame (j x l) of "environmental information,"
@@ -92,15 +96,19 @@ See LightGBM documentation for details.}
 
 \item{line_code}{Assign variable column names of line_code.Default is line_code.}
 
-\item{ms1}{Remove the line for which the number of missing environments > ms1.}
+\item{ms1}{PEI excludes environments with at least ms1 missing lines when supplied.}
 
 \item{ms2}{Remove the line for which the number of missing environments > ms2.}
+\item{pei_structure}{For PEI, block follows equation 16. The shared extension transfers marker effects to new sites.}
+\item{searching_daps}{For daily weather data, search windows of at least seven days on training means up to this day. NULL uses a fixed environmental index.}
+\item{standardize_E}{Standardize the interaction index using training environments.}
+\item{seed}{Optional random seed for PEI.}
 }
 \value{
 The class MMGP returns a list containing:
 The Observed and Predicted Values of each line in Multiple Environments.
 The Predictive accuracy in Multiple Environments.Calculated by Pearson Cor.
-The Predictive accuracy for All Environments.(Cross R2)
+Pooled Pearson correlation across environments.
 }
 \description{
 MMGP (Multi-environment Multi-Genomic Prediction) is a function
@@ -110,6 +118,12 @@ genetic and environmental information to predict phenotypic values.
 The function supports various genomic prediction methods and models,
 allowing users to choose the most suitable approach
 based on data characteristics and preferences.
+}
+\details{
+PEI uses unique line_code and env_code identifiers and one fixed environmental slope.
+rrBLUP and GBLUP use the same dual REML fit. rrBLUPJ and RRJ alias rrBLUP and RR.
+With block and independent marker effects, site holdout yields only a fixed mean.
+RM.G holds out lines, RM.E sites, and RM.GE both axes. Elements 4 and 5 give all predictions and fit details.
 }
 \examples{
 \donttest{
@@ -123,7 +137,7 @@ envMeanPara<-EPM(data=env_trait,env_paras=PTT_PTR)
 
 out<-MMGP(pheno=pheno,geno=geno,env=env_info,
          para=envMeanPara,Para_Name="PTT",model="rrBLUP",
-         depend="Norm",fold=2,reshuffle=5,methods="RM.G",
+         depend="PEI",fold=2,reshuffle=5,methods="RM.G",
          ms1=2,ms2=2)
 }
 }
