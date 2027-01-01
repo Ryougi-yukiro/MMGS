@@ -1,4 +1,8 @@
-#' @title Cross Vadidation and Genomic Prediction Cross environments
+# MMGS, GPL-3. PEI implementation revised 2027-01-01.
+# Source: Ryougi-yukiro/MMGS @ faab5bcad5bfdf4291fbcda575fb6ef9fbf7da92.
+# Load 08 before 09 when using source() outside the package.
+
+#' @title Multi-environment genomic cross-validation
 #'
 #' @description
 #' MMGP (Multi-environment Multi-Genomic Prediction) is a function
@@ -10,8 +14,8 @@
 #' based on data characteristics and preferences.
 #'
 #' @param geno Matrix (n x m) of genotypes for the training population:
-#'             n lines with m markers.Genotypes should be coded -1, 0, 1.
-#'             Missing data are not allowed.
+#'             n lines with m markers.PEI accepts -1/0/1 or 0/1/2 dosage.
+#'             Missing markers are not allowed.
 #' @param pheno Vector (n x j) of "phenotypes," i.e.,
 #'              observations or pre-processed, corrected values.
 #' @param env Data.frame (j x l) of "environmental information,"
@@ -27,7 +31,7 @@
 #' @param fold Number of folds for cross-validation.
 #'              Smallest recommended value is fold = 2.
 #' @param reshuffle Number of independent replicates for cross-validation.
-#'                  Smallest recommended value is reshuffle = 5.<br>
+#'                  RM.E runs once.
 #' @param methods A vector specifying the prediction methods to be used.
 #' @param model The options for genomic breeding cross vadiation methods.
 #' @param ENalpha Used for Elastic Net prediction model,
@@ -44,16 +48,27 @@
 #' @param GBM_params A list of parameters for LightGBM.
 #'                   See LightGBM documentation for details.
 #' @param GBM_rounds Number of training rounds for LightGBM.
-#' @param ms1 Remove the line for which the number of missing environments > ms1.
+#' @param ms1 PEI excludes sites with at least ms1 missing lines when supplied.
 #' @param ms2 Remove the line for which the number of missing environments > ms2.
 #' @param Envs Assign variable column names of Envs. Default is Envs.
 #' @param Obs Assign variable  names of Observed values. Default is Obs.
 #' @param line_code Assign variable column names of line_code.Default is line_code.
 #'
+#' @param pei_structure PEI only. 'block' follows eq. 16; 'shared' uses common
+#'   marker intercepts and slopes for prediction in unobserved environments.
+#' @param searching_daps For PEI, pass daily weather as para and the search horizon
+#'   to select a >=7 day window on training means. NULL uses a fixed index.
+#' @param standardize_E Scale the interaction index on training sites only.
+#' @param seed Optional reproducible PEI seed. The caller's RNG state is restored.
+#' @details PEI uses line_code IDs, env_code keys, and 0/1/2 or -1/0/1 markers.
+#'   For PEI rrBLUP and GBLUP use the same dual REML fit. rrBLUPJ and RRJ
+#'   are aliases of rrBLUP and RR. See the accompanying guide for the API.
+#'   RM.G holds out lines, RM.E sites, and RM.GE both axes.
+#'   The fourth result contains all out-of-fold predictions, the fifth fit details.
 #' @return The class MMGP returns a list containing:
 #'         The Observed and Predicted Values of each line in Multiple Environments.
 #'         The Predictive accuracy in Multiple Environments.Calculated by Pearson Cor.
-#'         The Predictive accuracy for All Environments.(Cross R2)
+#'         Pooled Pearson correlation across environments.
 #'
 #' @export
 #' @importFrom stats cor lm dist
@@ -72,14 +87,16 @@
 #'
 #' out<-MMGP(pheno=pheno,geno=geno,env=env_info,
 #'          para=envMeanPara,Para_Name="PTT",model="rrBLUP",
-#'          depend="Norm",fold=2,reshuffle=5,methods="RM.G",
+#'          depend="PEI",fold=2,reshuffle=5,methods="RM.G",
 #'          ms1=2,ms2=2)
 #' }
 MMGP<-function(pheno,geno,env,para,Para_Name,model,depend=NULL,
                fold=NULL,reshuffle=NULL,
                methods=NULL,ENalpha=NULL,SVM_cost=NULL,gamma=NULL,kernel=NULL,
                nIter=NULL,burnIn=NULL,thin=NULL,GBM_params=NULL,GBM_rounds=NULL,
-               Envs=NULL,Obs=NULL,line_code=NULL,ms1=NULL,ms2=NULL){
+               Envs=NULL,Obs=NULL,line_code=NULL,ms1=NULL,ms2=NULL,
+               pei_structure="block", searching_daps=NULL,
+               standardize_E=FALSE, seed=NULL){
   if(is.null(depend)){
     depend="Norm"
   }
@@ -94,12 +111,6 @@ MMGP<-function(pheno,geno,env,para,Para_Name,model,depend=NULL,
   }
   if(is.null(reshuffle)){
     reshuffle= 5
-  }
-  if(is.null(ms2)){
-    ms2= c(ncol(pheno)-1)-3;
-  }
-  if(is.null(ms1)){
-    ms1= nrow(pheno)*0.5;
   }
   if(is.null(kernel)){
     kernel="radial"
@@ -119,6 +130,26 @@ MMGP<-function(pheno,geno,env,para,Para_Name,model,depend=NULL,
   if(is.null(SVM_cost)){SVM_cost=10}
   if(is.null(gamma)){gamma=0.001}
   if(is.null(GBM_rounds)){GBM_rounds=100L}
+  if (!depend %in% c("Norm", "PEI")) stop("Unknown depend")
+  if (depend == "PEI") {
+    if (!exists(".pei_prepare", mode = "function"))
+      stop("Source R/08.Cross_vadiation.R before using PEI")
+    if (!is.null(seed)) {
+      had <- exists(".Random.seed", .GlobalEnv, inherits = FALSE)
+      if (had) previous <- get(".Random.seed", .GlobalEnv)
+      on.exit(if (had) assign(".Random.seed", previous, .GlobalEnv)
+              else if (exists(".Random.seed", .GlobalEnv, inherits = FALSE))
+                rm(".Random.seed", envir = .GlobalEnv), add = TRUE)
+      set.seed(.pei_count(seed, "seed", 0L))
+    }
+    opt <- .pei_options(model, pei_structure, standardize_E, methods, ENalpha,
+                        SVM_cost, gamma, kernel, nIter, burnIn, thin, GBM_params, GBM_rounds)
+    d <- .pei_prepare(pheno, geno, env, para, Para_Name, line_code,
+                      searching_daps, ms1, ms2)
+    return(.pei_cv(d, opt, methods, fold, reshuffle))
+  }
+  if (is.null(ms2)) ms2 <- ncol(pheno) - 4
+  if (is.null(ms1)) ms1 <- nrow(pheno) * 0.5
   removeSaveAt <- function(saveAt) {
     Sys.sleep(2)
     files <- list.files('.', paste0("^", saveAt,
@@ -725,620 +756,383 @@ MMGP<-function(pheno,geno,env,para,Para_Name,model,depend=NULL,
       r_across=cor.all;
       return(list(outforfigure,r_within,r_across));
     }
-  }else if(depend =="PEI"){
-    genotype.match=match(pheno[,1],geno[,1])
-    genotype_1=geno[genotype.match,];
-    genotype.impute=rrBLUP::A.mat(genotype_1[,-1],max.missing=0.5,
-                                  impute.method="mean",return.imputed=T);
-    SFI=cbind(genotype_1[,1],genotype.impute$imputed);
-    genotype=matrix(suppressWarnings(as.numeric(unlist(SFI))),nrow=nrow(SFI))
-    Marker=genotype[,-1];
-    n.marker=dim(Marker)[2];
-    if(methods=="RM.E"){
-      effect=matrix(999,n.marker,n.para)
-      intercept=matrix(999,1,n.para)
-      for(i in 1:n.para)
-      {
-        fit=rrBLUP::mixed.solve(pheno[,1+i],Z=Marker)
-        effect[,i]=fit$u
-        intercept[,i]=fit$beta
-      }
-      pheno.hat=matrix(999,n.line,dim(para)[1]);
-      cor.whole=numeric();
-      for(k in 1:n.para)
-      {
-        effect.hat=numeric();
-        for(j in 1:n.marker)
-        {
-          x1=para[,enp][-k];
-          y1=effect[j,-k];
-
-          coe=lm(y~x,data=data.frame(x=x1,y=y1));
-          y.hat=summary(coe)$coefficients[1,1]+
-            summary(coe)$coefficients[2,1]*para[,enp][k];
-          effect.hat=c(effect.hat,y.hat);
-        }
-        reg.intercept=data.frame(x=as.numeric(para[,enp][-k]),y=as.vector(intercept[-k]));
-        coe.intercept=lm(y~x,data=reg.intercept)
-        y.intercept=summary(coe.intercept)$coefficients[1,1]+
-          summary(coe.intercept)$coefficients[2,1]*as.numeric(para[,enp][k]);
-
-        pheno.hat[,k]=y.intercept+as.matrix(Marker)%*%as.matrix(effect.hat);
-        cor.each=cor(pheno.hat[,k],pheno[,k+1], use = "complete.obs");
-        cor.whole=c(cor.whole,cor.each);
-      }
-      observe=as.vector(as.matrix(pheno[,-1]));
-      predict=as.vector(pheno.hat);
-      r_within=cor.whole;names(r_within)=colnames(pheno)[-1];
-      r_within=data.frame(cor_within=r_within,para=colnames(pheno)[-1]);
-      r_across=cor(observe,predict,use = "complete.obs");
-      outforfigure=data.frame(obs=observe,pre=predict,
-                              col=rep(coloo,times=rep(n.line,n.para)),
-                              para=rep(colnames(pheno)[-1],
-                                       times=rep(n.line,n.para)))
-      return(list(outforfigure,r_within,r_across));
-    }
-    if(methods=="RM.G"){
-      cor.within<-matrix(999,reshuffle,n.para)
-      cor.all<-numeric()
-      if(model == "rrBLUPJ" | model == "RRJ"){
-        for(i in 1:reshuffle)
-        {
-          cross = sample(rep(1:fold,each=ceiling(n.line/fold)),n.line)
-          yhat.whole.cross=numeric();
-          yobs.whole.cross=numeric();
-          for(f in 1:fold)
-          {
-            id.T=c(1:n.line)[cross!=f]; id.V=c(1:n.line)[cross==f];
-            ##marker effect###
-            effect=matrix(999,n.marker,n.para);
-            intercept=matrix(999,1,n.para)
-
-            for(k in 1:n.para)
-            {
-              if(model == "rrBLUPJ"){
-                fit=rrBLUP::mixed.solve(pheno[id.T,1+k],Z=Marker[id.T,])
-                effect[,k]=fit$u
-                intercept[,k]=fit$beta
-              }
-              if(model == "RRJ"){
-                cv.fit<-glmnet::cv.glmnet(y=pheno[id.T,1+k],x=Marker[id.T,],
-                                          alpha=0)
-                lambda_min <- cv.fit$lambda.min
-                coef<-coef(cv.fit)
-                effect[,k]=coef@x[-1]
-                intercept[,k]=coef@x[1]
-              }
-            }
-            ##Slope###
-            effect.hat=numeric();
-            for(j in 1:n.marker)
-            {
-              x1=para[,enp]
-              y1=effect[j,]
-              coe=lm(y~x,data=data.frame(x=x1,y=y1))
-              y.hat=summary(coe)$coefficients[1,1]+
-                summary(coe)$coefficients[2,1]*para[,enp]
-              effect.hat=rbind(effect.hat,y.hat)
-            }
-
-            ##Environment intercept####
-            reg.intercept=data.frame(x=as.numeric(para[,enp]),
-                                     y=as.vector(intercept));
-            coe.intercept=lm(y~x,data=reg.intercept)
-            y.intercept=summary(coe.intercept)$coefficients[1,1]+
-              summary(coe.intercept)$coefficients[2,1]*as.numeric(para[,enp]);
-
-            ###All the predicted slope and intercept
-            yhat.para=matrix(999,length(id.V),n.para)
-            yobs.para=matrix(999,length(id.V),n.para)
-            for(j in 1:n.para)
-            {
-              yobs=pheno[id.V,j+1]
-              yhat=y.intercept[j]+
-                (as.matrix(Marker[id.V,])%*%as.matrix(effect.hat))[,j]
-              yhat.para[,j]=yhat;
-              yobs.para[,j]=yobs;
-            }
-            yhat.whole.cross=rbind(yhat.whole.cross,yhat.para);
-            yobs.whole.cross=rbind(yobs.whole.cross,yobs.para);
-          }
-          for(j in 1:n.para)
-          {cor.within[i,j]=cor(yhat.whole.cross[,j],yobs.whole.cross[,j],
-                               use = "complete.obs");}
-          cor.all=c(cor.all,cor(as.vector(yhat.whole.cross),
-                                as.vector(yobs.whole.cross),
-                                use = "complete.obs"));
-        }
-        r_within=apply(cor.within,2,mean);names(r_within)=colnames(pheno)[-1]
-        #Correlation across environment 50 times
-        r_across=mean(cor.all)
-        #Observation and prediction last time
-        colnames(cor.within)=colnames(pheno)[-1]
-        r_within=cor.within
-        r_across=cor.all
-        #return(list(r_within,r_across))
-        #return(list(outforfigure,r_within,r_across))
-        outforfigure=data.frame(obs=as.vector(yobs.whole.cross),
-                                pre=as.vector(yhat.whole.cross),
-                                col=rep(coloo,times=rep(n.line,n.para)),
-                                para=rep(colnames(pheno)[-1],
-                                         times=rep(n.line,n.para)))
-        return(list(outforfigure,r_within,r_across))
-      }
-      else{
-        cor.within<-matrix(999,reshuffle,n.para)
-        cor.all<-numeric()
-        for(r in 1:reshuffle){
-          cross = sample(rep(1:fold,each=ceiling(n.line/fold)),n.line)
-          yhat.whole.cross<-data.frame()
-          yobs.whole.cross<-data.frame()
-          for(f in 1:fold)
-          {
-            id.T=c(1:n.line)[cross!=f]; id.V=c(1:n.line)[cross==f]
-            ##marker effect###
-            #Test SNP matrix
-            Test<-as.matrix(geno[id.T,-1])
-
-            n <- nrow(Test)
-            m <- ncol(Test)
-            new_n <- n * n.para
-            new_m <- m * n.para
-            M <- matrix(0, nrow = new_n, ncol = new_m)
-            for (i in 1:n.para) {
-              row_start <- (i - 1) * n + 1
-              row_end <- i * n
-              col_start <- (i - 1) * m + 1
-              col_end <- i * m
-              M[row_start:row_end, col_start:col_end] <- Test
-            }
-            v <- para[,Para_Name]
-            extra_block <- matrix(rep(v, each = n*m), nrow = n*n.para, ncol = m, byrow = TRUE)
-
-            M<-cbind(M, extra_block)
-
-            #Pred SNP matrix
-            Pred<-as.matrix(geno[id.V,-1])
-            n <- nrow(Pred)
-            m <- ncol(Pred)
-            new_n <- n * n.para
-            new_m <- m * n.para
-            N <- matrix(0, nrow = new_n, ncol = new_m)
-            for (i in 1:n.para) {
-              row_start <- (i - 1) * n + 1
-              row_end <- i * n
-              col_start <- (i - 1) * m + 1
-              col_end <- i * m
-              N[row_start:row_end, col_start:col_end] <- Pred
-            }
-            extra_block <- matrix(rep(v, each = n*m), nrow = n*n.para, ncol = m, byrow = TRUE)
-
-            N<-cbind(N, extra_block)
-
-
-            n <- nrow(as.matrix(geno[,-1]))
-            m <- ncol(as.matrix(geno[,-1]))
-            GENO <- matrix(0, nrow = n * n.para, ncol = m * n.para)
-            for (i in 1:n.para) {
-              row_start <- (i - 1) * n + 1
-              row_end <- i * n
-              col_start <- (i - 1) * m + 1
-              col_end <- i * m
-              GENO[row_start:row_end, col_start:col_end] <- as.matrix(geno[,-1])
-            }
-            extra_block <- matrix(rep(v, each = n*m), nrow = n*n.para, ncol = m, byrow = TRUE)
-
-            GENO<-cbind(GENO, extra_block)
-
-
-            #pheno1
-            yNa<-pheno[which(as.character(pheno$line_code)%in%
-                               c("line_code",as.character(geno[id.T,1]))),]
-            yNas <- yNa[order(factor(yNa$line_code, levels = geno[id.T,1])), ]
-            yNal <- yNas %>%tidyr::pivot_longer(cols = -line_code,
-                                                names_to = "Envs",
-                                                values_to = "Obs")
-            yNal<-as.data.frame(yNal)
-            yNa<-yNal[order(yNal[,2]), ]
-            #pheno2
-            y_Prd <- pheno[which(as.character(pheno$line_code)%in%
-                                   c("line_code",as.character(geno[id.V,1]))),]
-            y_Prds <- y_Prd[order(factor(y_Prd$line_code,
-                                         levels = geno[id.V,1])), ]
-            y_Prdl <- y_Prds %>%tidyr::pivot_longer(cols = -line_code,
-                                                    names_to = "Envs",
-                                                    values_to = "Obs")
-            y_Prdl<-as.data.frame(y_Prdl)
-            y_Prd<-y_Prdl[order(y_Prdl[,2]), ]
-            #pheno3
-            y <- pheno[which(as.character(pheno$line_code)%in%
-                               c("line_code",as.character(geno[,1]))),]
-            ys <- y[order(factor(y$line_code, levels = geno[,1])), ]
-            yl <- ys %>%tidyr::pivot_longer(cols = -line_code,
-                                            names_to = "Envs",
-                                            values_to = "Obs")
-            yl<-as.data.frame(yl)
-            y<-yl[order(yl[,2]),]
-            print("OK")
-
-            if (model == "RF"){
-              missing_rows_index <- which(!complete.cases(yNa[, ncol(yNa)]))
-              M <- M[-missing_rows_index, ]
-              print(dim(M))
-              print(dim(yNa))
-              Prd<-randomForest::randomForest(M, y=yNa[,ncol(yNa)],
-                                              xtest=N)$test$predicted
-              PrdM<-data.frame(y_Prd, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(id_cols = "line_code",
-                                                      names_to = "Envs",
-                                                      values_to = "Obs")
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            if (model == "rrBLUP"){
-              ans<-rrBLUP::mixed.solve(y=yNa[,ncol(yNa)],Z=M)
-              e<-as.matrix(ans$u)
-              G.pred<-N
-              y_pred<-as.matrix(G.pred) %*% e
-              Prd<-c(y_pred[,1])+c(ans$beta)
-              PrdM<-data.frame(y_Prd, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd"
-              )
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            else if (model == "RR"){
-              cv.fit <- glmnet::cv.glmnet(M,yNa[,ncol(yNa)],
-                                          family="gaussian",alpha=0)
-              lambda_min <- cv.fit$lambda.min
-              Prd<- stats::predict(cv.fit,newx=N,s=c(lambda_min))
-              #coef<-coef(cv.fit)
-              #e=as.matrix(coef@x[-1])
-              #G.pred=N
-              #selected_features <- which(as.vector(coef(cv.fit)[-1, ]) != 0)
-              #G.pred_RR <- G.pred[, selected_features]
-              #y_pred=as.matrix(G.pred_RR) %*% e
-              #Prd=c(y_pred[,1])+c(coef@x[1])
-              PrdM<-data.frame(y_Prd, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd"
-              )
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            else if (model == "LASSO"){
-              cv.fit <- glmnet::cv.glmnet(M,yNa[,ncol(yNa)],
-                                          family="gaussian",alpha=1)
-              lambda_min <- cv.fit$lambda.min
-              Prd<- stats::predict(cv.fit,newx=N,s=c(lambda_min))
-              #coef<-coef(cv.fit)
-              #e=as.matrix(coef@x[-1])
-              #G.pred=N
-              #selected_features <- which(as.vector(coef(cv.fit)[-1, ]) != 0)
-              #G.pred_LASSO <- G.pred[, selected_features]
-              #y_pred=as.matrix(G.pred_LASSO) %*% e
-              #Prd=c(y_pred[,1])+c(coef@x[1])
-              PrdM<-data.frame(y_Prd, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd"
-              )
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            else if (model == "EN"){
-              cv.fit <- glmnet::cv.glmnet(M,yNa[,ncol(yNa)],
-                                          family="gaussian",alpha=ENalpha)
-              lambda_min <- cv.fit$lambda.min
-              Prd<- stats::predict(cv.fit,newx=N,s=c(lambda_min))
-              #coef<-coef(cv.fit)
-              #e=as.matrix(coef@x[-1])
-              #G.pred=N
-
-
-              #G.pred_EN <- G.pred[, selected_features]
-              #y_pred=as.matrix(G.pred_EN) %*% e
-              #Prd=c(y_pred[,1])+c(coef@x[1])
-              PrdM<-data.frame(y_Prd, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd"
-              )
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            else if (model == "GBLUP"){
-              GENO<-as.data.frame(GENO)
-              rowname<-paste(y[,1],y[,2], sep="-")
-              rownames(GENO)<-rowname
-              A<-rrBLUP::A.mat(GENO)
-              y2<-y %>%
-                group_by(Envs) %>%
-                mutate(row_number = row_number()) %>%
-                mutate(Obs = ifelse(row_number %in% id.V, NA, Obs)) %>%
-                select(-row_number)
-              y2<-as.data.frame(y2)
-              dataF=data.frame(genoID=rownames(GENO),yield=y2[,ncol(y2)])
-              MODEL<-rrBLUP::kin.blup(data=dataF,geno="genoID",
-                                      pheno="yield", GAUSS=FALSE, K=A,
-                                      PEV=TRUE,n.core=1,theta.seq=NULL)
-              Prd<-MODEL$pred
-              PrdM<-data.frame(y2, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd"
-              )
-              PrdM_wide<-as.data.frame(PrdM_wide)
-              PrdM_wide<-PrdM_wide[PrdM_wide$line_code %in% geno[id.V,1], ]
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            else if (model == "BA" | model == "BC" | model == "BL" | model == "BRR"
-                     | model == "BB" ){
-              saveAt = stringi::stri_rand_strings(1, 32, '[a-zA-Z]');
-              S0=NULL;weights=NULL;R2=0.5;
-              if(model == "BA"){
-                nIter=nIter;burnIn=burnIn;thin=thin;
-                ETA<-list(list(X=GENO,model='BayesA'))}
-              else if (model == "BB"){
-                nIter=nIter;burnIn=burnIn;thin=thin;
-                ETA<-list(list(X=GENO,model='BayesB'))}
-              else if (model == "BC"){
-                nIter=nIter;burnIn=burnIn;thin=thin;
-                ETA<-list(list(X=GENO,model='BayesC'))}
-              else if (model == "BL"){
-                nIter=nIter;burnIn=burnIn;thin=thin;
-                ETA<-list(list(X=GENO,model='BL'))}
-              else if (model == "BRR"){
-                nIter=nIter;burnIn=burnIn;thin=thin;
-                ETA<-list(list(X=GENO,model='BRR'))}
-              y2<-y %>%
-                group_by(Envs) %>%
-                mutate(row_number = row_number()) %>%
-                mutate(Obs = ifelse(row_number %in% id.V, NA, Obs)) %>%
-                select(-row_number)
-              y2<-as.data.frame(y2)
-              model.inter=BGLR::BGLR(y=y2[,ncol(y2)],ETA=ETA,
-                                     nIter=nIter,burnIn=burnIn,thin=thin,
-                                     saveAt=saveAt,df0=5,S0=S0,
-                                     weights=weights,R2=R2,verbose=F)
-              #return(list(y,model.inter))
-              PrdM<-data.frame(y2, Prd = as.numeric(model.inter$yHat))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd"
-              )
-              PrdM_wide<-as.data.frame(PrdM_wide)
-              PrdM_wide<-PrdM_wide[PrdM_wide$line_code %in% geno[id.V,1], ]
-              PrdM_wide<-as.data.frame(PrdM_wide)
-              removeSaveAt(saveAt)
-            }
-            else if (model == "RKHS" | model == "MKRKHS"){
-              GENO<-as.data.frame(GENO)
-              rowname<-paste(y[,1],y[,2], sep="-")
-              rownames(GENO)<-rowname
-              y2<-y %>%
-                group_by(Envs) %>%
-                mutate(row_number = row_number()) %>%
-                mutate(Obs = ifelse(row_number %in% id.V, NA, Obs)) %>%
-                select(-row_number)
-              y2<-as.data.frame(y2)
-              X <- GENO
-              p <- ncol(X)
-              X <- scale(X,center=TRUE,scale=TRUE)
-              D <- (as.matrix(dist(X,method='euclidean'))^2)/p
-              h <- 0.5
-              K <- exp(-h*D)
-              saveAt=stringi::stri_rand_strings(1, 32, '[a-zA-Z]')
-              if(model =="RKHS"){
-                ETA= list(list(K=K, model='RKHS'))
-                model_RKHS<-BGLR::BGLR(y=y2[,ncol(y2)],ETA=ETA,
-                                       nIter=nIter, burnIn=burnIn,
-                                       saveAt = saveAt,verbose=F)
-              }
-              else if(model =="MKRKHS"){
-                h <- sqrt(c(0.2,0.5,0.8))
-                #3# Kernel Averaging using BGLR
-                ETA <- list(list(K=exp(-h[1]*D),model='RKHS'),
-                            list(K=exp(-h[2]*D),model='RKHS'),
-                            list(K=exp(-h[3]*D),model='RKHS'))
-                model_RKHS<-BGLR::BGLR(y=y2[,ncol(y2)],ETA=ETA,
-                                       nIter=nIter, burnIn=burnIn,
-                                       saveAt = saveAt,verbose=F)
-              }
-              PrdM<-data.frame(y, Prd = as.numeric(model_RKHS$yHat))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd"
-              )
-              PrdM_wide<-as.data.frame(PrdM_wide)
-              PrdM_wide<-PrdM_wide[PrdM_wide$line_code %in% geno[id.V,1], ]
-              PrdM_wide<-as.data.frame(PrdM_wide)
-              removeSaveAt(saveAt)
-            }
-            else if (model == "SVM"){
-              model_SVM <- e1071::svm(M,yNa[,ncol(yNa)],method="nu-regression",
-                                      kernel=kernel,cost=SVM_cost,gamma=gamma)
-              Prd <- stats::predict(model_SVM,N)
-              PrdM<-data.frame(y_Prd, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd")
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            else if (model == "GBM"){
-              if(is.null(GBM_params)){
-                params <- list(boosting="gbdt",objective = "regression",
-                               metric = "RMSE",min_data = 1L,
-                               learning_rate = 0.01,num_iterations=1000,
-                               num_leaves=3,max_depth=-1,
-                               early_stopping_round=50L,cat_l2=10,
-                               skip_drop=0.5,drop_rate=0.5,
-                               cat_smooth=5)
-              }
-              dtrain <- lightgbm::lgb.Dataset(M, label = yNa[,ncol(yNa)])
-              dtest <- lightgbm::lgb.Dataset.create.valid(dtrain, N,
-                                                          label = y_Prd[,ncol(y_Prd)])
-              valids <- list(test = dtest)
-              model_GBM <- lightgbm::lgb.train(params = params,data = dtrain,
-                                               valids = valids,
-                                               nrounds = GBM_rounds,
-                                               verbose = -1)
-              Prd <- stats::predict(model_GBM, N)
-              PrdM<-data.frame(y_Prd, Prd = as.numeric(Prd))
-              PrdM_wide<- PrdM %>% tidyr::pivot_wider(
-                id_cols = "line_code",
-                names_from = "Envs",
-                values_from = "Prd")
-              PrdM_wide<-as.data.frame(PrdM_wide)
-            }
-            yhat.whole.cross<-rbind(yhat.whole.cross,PrdM_wide)
-          }
-          #need improve
-          yobs.whole.cross <- ys
-          yobs.whole.crossl<-tidyr::gather(yobs.whole.cross,
-                                           key = "Envs",
-                                           value = "Obs",
-                                           -line_code)
-          yhat.whole.cross <- yhat.whole.cross[order(factor(yhat.whole.cross$line_code,
-                                                            levels = ys[,1])), ]
-          #yhat.whole.cross <- rbind(yhat.whole.cross,yNas)
-          yhat.whole.cross <- stats::aggregate(. ~ line_code, data = yhat.whole.cross,
-                                               FUN = mean)
-          yhat.whole.cross <- yhat.whole.cross[order(factor(yhat.whole.cross$line_code,
-                                                            levels = yobs.whole.cross[,1])), ]
-          yhat.whole.cross <- yhat.whole.cross %>% select(colnames(yobs.whole.cross))
-          yhat.whole.crossl<-tidyr::gather(yhat.whole.cross,
-                                           key = "Envs",
-                                           value = "Pre",
-                                           -line_code)
-          cor.all<-c(cor.all,cor(as.vector(yhat.whole.crossl[,3]),
-                                 as.vector(yobs.whole.crossl[,3]),
-                                 use = "complete.obs"))
-          #print(cor.all)
-          for(k in 1:n.para){
-            cor.within[r,k]<-cor(yhat.whole.cross[,k+1],
-                                 yobs.whole.cross[,k+1],use = "complete.obs")
-          }
-          #return(cor.within)
-        }
-        #Correlation within environment 50 times
-        r_within=apply(cor.within,2,mean);names(r_within)=colnames(pheno)[-1]
-        #Correlation across environment 50 times
-        r_across=mean(cor.all)
-        #Observation and prediction last time
-        colnames(cor.within)=colnames(pheno)[-1]
-        r_within=cor.within
-        r_across=cor.all
-        outforfigure<-data.frame(Obs=yobs.whole.crossl[,3],
-                                 Pre=yhat.whole.crossl[,3])
-        outforfigure<-data.frame(outforfigure,
-                                 col=rep(coloo,times=rep(n.line,n.para)),
-                                 Envs=yobs.whole.crossl[,2])
-        return(list(outforfigure,r_within,r_across))
-        #return(list(outforfigure,r_within,r_across))
-      }
-      if(methods=="RM.GE"){
-        cor.within=matrix(999,reshuffle,n.para);cor.all=numeric();
-        for(i in 1:reshuffle)
-        {
-          cross = sample(rep(1:fold,each=ceiling(n.line/fold)),n.line)
-          obs_matrix=numeric();pre_matrix=numeric();
-          for(f in 1:fold)
-          {
-            id.T=c(1:n.line)[cross!=f]; id.V=c(1:n.line)[cross==f];
-            effect=matrix(999,n.marker,n.para);
-            intercept=matrix(999,1,n.para)
-
-            for(k in 1:n.para)
-            {
-              if(model == "rrBLUP"){
-                fit=rrBLUP::mixed.solve(pheno[id.T,1+k],Z=Marker[id.T,])
-                effect[,k]=fit$u
-                intercept[,k]=fit$beta}
-              if(model == "RR"){
-                cv.fit<-glmnet::cv.glmnet(y=pheno[id.T,1+k],x=Marker[id.T,],
-                                          alpha=0)
-                lambda_min <- cv.fit$lambda.min
-                coef<-coef(cv.fit)
-                effect[,k]=coef@x[-1]
-                intercept[,k]=coef@x[1]
-              }
-            }
-            ##predict marker effect###
-            obs.para=numeric();pre.para=numeric();
-            for(kk in 1:n.para)
-            {
-              effect.hat=numeric();
-              for(j in 1:n.marker)
-              {
-                x1=para[-kk,enp];
-                y1=effect[j,-kk];
-                coe=lm(y~x,data=data.frame(x=x1,y=y1));
-                y.hat=summary(coe)$coefficients[1,1]+
-                  summary(coe)$coefficients[2,1]*para[kk,enp];
-                effect.hat=rbind(effect.hat,y.hat);
-              }
-              ##Environment intercept####
-              reg.intercept=data.frame(x=as.numeric(para[-kk,enp]),
-                                       y=as.vector(intercept[-kk]));
-              coe.intercept=lm(y~x,data=reg.intercept)
-              y.intercept=summary(coe.intercept)$coefficients[1,1]+
-                summary(coe.intercept)$coefficients[2,1]*as.numeric(para[kk,enp]);
-
-              ###All the predicted slope and intercept
-              yhat=y.intercept+
-                (as.matrix(Marker[id.V,])%*%as.matrix(effect.hat))[,j];
-              yobs=pheno[id.V,kk+1];
-              obs.para=cbind(obs.para,yobs);
-              pre.para=cbind(pre.para,yhat);
-            }
-            #########
-
-            obs_matrix=rbind(obs_matrix,obs.para);
-            pre_matrix=rbind(pre_matrix,pre.para);
-
-          }
-          cor.shuffle=cor(as.vector(obs_matrix),
-                          as.vector(pre_matrix),use = "complete.obs")
-          cor.all=c(cor.all,cor.shuffle);
-          for(j in 1:n.para)
-          {cor.within[i,j]=cor(obs_matrix[,j],
-                               pre_matrix[,j],use = "complete.obs");}
-        }
-        yhat.whole.cross=pre_matrix;
-        yobs.whole.cross=obs_matrix;
-        #Correlation within environment 50 times
-        r_within=apply(cor.within,2,mean);names(r_within)=colnames(pheno)[-1];
-        #Correlation across environment 50 times
-        r_across=mean(cor.all);
-        #Observation and prediction last time
-        outforfigure=data.frame(obs=as.vector(yobs.whole.cross),
-                                pre=as.vector(yhat.whole.cross),
-                                col=rep(coloo,times=rep(n.line,n.para)),
-                                para=rep(colnames(pheno)[-1],
-                                         times=rep(n.line,n.para)))
-        colnames(cor.within)=colnames(pheno)[-1];
-        r_within=cor.within;
-        r_across=cor.all;
-        return(list(outforfigure,r_within,r_across));
-      }
-    }
   }
 }
-removeSaveAt <- function(saveAt) {
-  Sys.sleep(2)
-  files <- list.files('.', paste0("^", saveAt,
-                                  '.*(lambda|mu|varE|varB|varU|ScaleBayesA|
-                                  parBayesB|parBayesC)\\.dat$'))
-  tryCatch({
-    invisible(lapply(files, file.remove))
-  }, error = function(e) {
 
+# Common PEI code for MMGP and MMPrdM. All cell indices are column-major:
+# line varies fastest, environment slowest (eq. 6). No phenotype is imputed.
+.pei_count <- function(x, name, lower = 1L) {
+  if (length(x) != 1L || !is.numeric(x) || !is.finite(x) ||
+      x < lower || x > .Machine$integer.max || x != floor(x))
+    stop(name, " must be an integer >= ", lower)
+  as.integer(x)
+}
+
+.pei_key <- function(x, label) {
+  x <- as.character(x)
+  if (!length(x) || anyNA(x) || any(!nzchar(trimws(x))) || anyDuplicated(x))
+    stop(label, " must contain unique, nonempty IDs")
+  x
+}
+
+.pei_numeric <- function(x, label) {
+  if (is.factor(x)) x <- as.character(x)
+  z <- suppressWarnings(as.numeric(x))
+  if (any(is.na(z) & !is.na(x)) || any(is.infinite(z)))
+    stop(label, " contains nonnumeric or infinite values")
+  z
+}
+
+.pei_matrix <- function(x, id, label) {
+  if (is.matrix(x) && !id %in% colnames(x) && !is.null(rownames(x)) &&
+      !is.null(colnames(x))) {
+    ids <- rownames(x)
+    x <- as.data.frame(x, optional = TRUE, stringsAsFactors = FALSE)
+    x[[id]] <- ids
+  }
+  x <- as.data.frame(x, stringsAsFactors = FALSE, optional = TRUE)
+  if (!id %in% names(x) || ncol(x) < 2 || !nrow(x))
+    stop(label, " needs an ID column named ", id, " and data columns")
+  ids <- .pei_key(x[[id]], label)
+  .pei_key(names(x), paste(label, "columns"))
+  x[[id]] <- NULL
+  z <- do.call(cbind, lapply(x, .pei_numeric, label = label))
+  dimnames(z) <- list(ids, names(x))
+  z
+}
+
+# Precompute weather summaries only. The winning window is chosen again for
+# every training mask. Use row order within site if Date is unavailable.
+.pei_weather <- function(para, sites, variables, days) {
+  if (!length(variables) || !all(variables %in% names(para)) ||
+      any(variables %in% c("mean", "q25", "q75", "n_obs", "env_code", "Date")))
+    stop("Supply environmental covariates in Para_Name, never phenotype summaries")
+  if (is.null(days)) {
+    if (length(variables) != 1L) stop("Specify one fixed index or use searching_daps")
+    k <- match(sites, .pei_key(para$env_code, "para$env_code"))
+    v <- .pei_numeric(para[[variables]][k], "environmental index")
+    if (anyNA(v)) stop("Missing environment or environmental index")
+    return(list(values = matrix(v, ncol = 1L),
+                info = data.frame(variable = variables, start = NA_integer_, end = NA_integer_)))
+  }
+  days <- .pei_count(days, "searching_daps", 7L)
+  by_site <- lapply(sites, function(s) {
+    a <- para[which(para$env_code == s), , drop = FALSE]
+    if (nrow(a) < days) stop("Insufficient daily weather for ", s)
+    if ("Date" %in% names(a)) {
+      .pei_key(a$Date, paste("Date in", s))
+      a <- a[order(a$Date), , drop = FALSE]
+    }
+    a[seq_len(days), , drop = FALSE]
   })
+  first <- rep(seq_len(days - 6L), times = (days - 6L):1)
+  last <- unlist(lapply(seq_len(days - 6L), function(i) (i + 6L):days))
+  values <- lapply(variables, function(v) {
+    t(matrix(vapply(by_site, function(a) {
+      z <- .pei_numeric(a[[v]], v)
+      if (anyNA(z)) stop("Incomplete daily weather for ", v)
+      cs <- c(0, cumsum(z))
+      (cs[last + 1L] - cs[first]) / (last - first + 1L)
+    }, numeric(length(first))), nrow = length(first)))
+  })
+  list(values = do.call(cbind, values),
+       info = data.frame(variable = rep(variables, each = length(first)),
+                         start = first, end = last))
+}
+
+.pei_prepare <- function(pheno, geno, env, para, Para_Name, line_code,
+                         searching_daps, ms1 = NULL, ms2 = NULL) {
+  id <- if (is.null(line_code)) "line_code" else line_code
+  Y <- .pei_matrix(pheno, id, "pheno")
+  M <- .pei_matrix(geno, id, "geno")
+  if (!is.null(ms1)) {
+    # Preserve the historical >= ms1 environment exclusion threshold.
+    Y <- Y[, colSums(is.na(Y)) < .pei_count(ms1, "ms1"), drop = FALSE]
+  }
+  if (!is.null(ms2))
+    Y <- Y[rowSums(is.na(Y)) <= .pei_count(ms2, "ms2", 0L), , drop = FALSE]
+  if (!nrow(Y) || !ncol(Y)) stop("No lines or environments remain")
+  sites <- colnames(Y)
+  if (!all(sites %in% .pei_key(env$env_code, "env$env_code")))
+    stop("env must include all phenotype environments")
+  k <- match(rownames(Y), rownames(M))
+  if (anyNA(k)) stop("Missing genotype for ", rownames(Y)[which(is.na(k))[1]])
+  M <- M[k, , drop = FALSE]
+  if (anyNA(M)) stop("Missing marker dosage. Impute markers before fitting")
+  if (any(M < 0) && all(M %in% c(-1, 0, 1))) M <- M + 1
+  if (any(M < 0 | M > 2)) stop("Expected -1/0/1 or 0/1/2 additive dosage")
+  if (is.null(para$env_code)) stop("para needs env_code")
+  weather <- .pei_weather(para, sites, Para_Name, searching_daps)
+  list(Y = Y, M = M, G = tcrossprod(M) / ncol(M), weather = weather,
+       id = id, row = as.vector(row(Y)), col = as.vector(col(Y)))
+}
+
+.pei_index <- function(d, train, standardize) {
+  y <- d$Y
+  y[!train] <- NA_real_
+  means <- colMeans(y, na.rm = TRUE)
+  active <- is.finite(means)
+  w <- d$weather
+  j <- 1L
+  r2 <- NA_real_
+  if (!is.na(w$info$start[1])) {
+    if (sum(active) < 3L || stats::sd(means[active]) == 0)
+      stop("Window selection needs >=3 training environments with varying means")
+    r <- suppressWarnings(stats::cor(means[active], w$values[active, , drop = FALSE]))
+    if (!any(is.finite(r))) stop("No variable weather window in training data")
+    j <- which.max(r^2)
+    r2 <- r[j]^2
+  }
+  e <- w$values[, j]
+  center <- mean(e[active])
+  spread <- stats::sd(e[active])
+  if (!is.finite(spread) || spread == 0) {
+    if (standardize || any(!active))
+      stop("Environmental slope cannot be estimated from constant training indices")
+    z <- rep(0, length(e))
+  } else z <- (e - center) / spread
+  list(E = if (standardize) z else e, z = z,
+       info = data.frame(w$info[j, , drop = FALSE], R2 = r2,
+                         center = center, spread = spread, standardized = standardize))
+}
+
+# Rotate y and fixed effects to the eigenspace of the training kernel.
+# Balanced trials need only two small decompositions. For incomplete blocks
+# the per-site eigensystems also avoid a large dense marker design.
+.pei_rotate <- function(d, tr, H, A, block) {
+  i <- d$row[tr]
+  j <- d$col[tr]
+  I <- sort(unique(i))
+  J <- sort(unique(j))
+  if (length(tr) == length(I) * length(J)) {
+    g <- eigen(d$G[I, I, drop = FALSE], symmetric = TRUE)
+    h <- eigen(H[J, J, drop = FALSE], symmetric = TRUE)
+    U <- g$vectors
+    V <- h$vectors
+    rotate <- function(x) as.vector(crossprod(U, matrix(x, length(I))) %*% V)
+    back <- function(x) as.vector(U %*% matrix(x, length(I)) %*% t(V))
+    return(list(A = vapply(seq_len(ncol(A)), function(k) rotate(A[, k]),
+                           numeric(nrow(A))),
+                L = as.vector(outer(g$values, h$values)), back = back))
+  }
+  groups <- if (block) split(seq_along(tr), j) else list(seq_along(tr))
+  eig <- lapply(groups, function(s) {
+    K <- d$G[i[s], i[s], drop = FALSE] * H[j[s], j[s], drop = FALSE]
+    eigen(K, symmetric = TRUE)
+  })
+  L <- numeric(length(tr))
+  for (k in seq_along(groups)) {
+    s <- groups[[k]]
+    L[s] <- eig[[k]]$values
+    A[s, ] <- crossprod(eig[[k]]$vectors, A[s, , drop = FALSE])
+  }
+  back <- function(x) {
+    for (k in seq_along(groups)) {
+      s <- groups[[k]]
+      x[s] <- eig[[k]]$vectors %*% x[s]
+    }
+    x
+  }
+  list(A = A, L = L, back = back)
+}
+
+# Profile restricted likelihood with one iid marker variance and one error
+# variance. Scaling the entire kernel only changes the variance units.
+.pei_blup <- function(d, tr, te, X, H, block) {
+  a <- .pei_rotate(d, tr, H, cbind(d$Y[tr], X[tr, , drop = FALSE]), block)
+  L <- pmax(a$L, 0)
+  df <- length(tr) - ncol(X)
+  if (df <= 0L || max(L) == 0) stop("Insufficient information to fit PEI")
+  y <- a$A[, 1L]
+  x <- a$A[, -1L, drop = FALSE]
+  profile <- function(log_ratio, fit = FALSE) {
+    v <- L + exp(log_ratio)
+    R <- chol(crossprod(x, x / v))
+    b <- backsolve(R, forwardsolve(t(R), crossprod(x, y / v)))
+    u <- y - drop(x %*% b)
+    if (fit) return(list(beta = b, alpha = a$back(u / v)))
+    sum(log(v)) + 2 * sum(log(diag(R))) +
+      df * log(max(sum(u^2 / v) / df, .Machine$double.xmin))
+  }
+  bounds <- log(mean(L)) + c(-18, 18)
+  sol <- stats::optimize(profile, bounds, tol = 1e-7)
+  fit <- profile(sol$minimum, TRUE)
+  W <- matrix(0, nrow(d$Y), ncol(d$Y))
+  W[tr] <- fit$alpha
+  genetic <- d$G %*% W %*% H
+  list(pred = drop(X[te, , drop = FALSE] %*% fit$beta) + genetic[te],
+       lambda = exp(sol$minimum))
+}
+
+# Explicit design for estimators requiring predictors. Within an environment
+# each row has the 2p entries [M_i, E_j M_i] (eqs. 14-15).
+.pei_design <- function(d, cells, E, block) {
+  j <- d$col[cells]
+  M <- d$M[d$row[cells], , drop = FALSE]
+  B <- cbind(M, E[j] * M)
+  if (!block) return(unname(B))
+  Z <- matrix(0, length(cells), ncol(B) * ncol(d$Y))
+  for (k in unique(j))
+    Z[j == k, (k - 1L) * ncol(B) + seq_len(ncol(B))] <- B[j == k, , drop = FALSE]
+  Z
+}
+
+.pei_other <- function(d, tr, te, X, E, block, opt) {
+  model <- opt$model
+  package <- switch(model, RR = , LASSO = , EN = "glmnet", RF = "randomForest",
+                    GBM = "lightgbm", SVM = "e1071", "BGLR")
+  if (!requireNamespace(package, quietly = TRUE)) stop("Install ", package, " for ", model)
+  cells <- c(tr, te)
+  B <- .pei_design(d, cells, E, block)
+  a <- seq_along(tr)
+  b <- length(tr) + seq_along(te)
+  y <- d$Y[tr]
+  if (package == "BGLR") {
+    eta <- list()
+    if (ncol(X) > 1L) eta <- list(list(X = X[cells, -1, drop = FALSE], model = "FIXED"))
+    if (model %in% c("RKHS", "MKRKHS")) {
+      D <- as.matrix(stats::dist(B))^2 / ncol(B)
+      hs <- if (model == "RKHS") 0.5 else sqrt(c(0.2, 0.5, 0.8))
+      for (h in hs) eta[[length(eta) + 1L]] <- list(K = exp(-h * D), model = "RKHS")
+    } else {
+      keep <- apply(B[a, , drop = FALSE], 2L, stats::var) > 0
+      method <- switch(model, BA = "BayesA", BB = "BayesB", BC = "BayesC", model)
+      eta[[length(eta) + 1L]] <- list(X = B[, keep, drop = FALSE], model = method)
+    }
+    tmp <- tempfile("MMGS-")
+    if (!dir.create(tmp)) stop("Cannot create BGLR scratch directory")
+    on.exit(unlink(tmp, recursive = TRUE))
+    fit <- BGLR::BGLR(y = c(y, rep(NA_real_, length(te))), ETA = eta,
+                      saveAt = file.path(tmp, "fit-"), verbose = FALSE,
+                      nIter = opt$nIter, burnIn = opt$burnIn, thin = opt$thin)
+    return(fit$yHat[b])
+  }
+  design <- cbind(X[cells, -1, drop = FALSE], B)
+  colnames(design) <- paste0("x", seq_len(ncol(design)))
+  x <- design[a, , drop = FALSE]
+  new <- design[b, , drop = FALSE]
+  if (package == "glmnet") {
+    alpha <- switch(model, RR = 0, LASSO = 1, EN = opt$ENalpha)
+    ids <- unique(d$row[tr])
+    if (length(ids) < 3L) stop("glmnet needs at least 3 training lines")
+    folds <- sample(rep_len(seq_len(min(10L, length(ids))), length(ids)))
+    fit <- glmnet::cv.glmnet(x, y, alpha = alpha, standardize = FALSE,
+                            foldid = folds[match(d$row[tr], ids)],
+                            penalty.factor = c(rep(0, ncol(X) - 1L), rep(1, ncol(B))))
+    return(as.numeric(stats::predict(fit, newx = new, s = "lambda.min")))
+  }
+  if (model == "RF") fit <- randomForest::randomForest(x = x, y = y)
+  if (model == "SVM")
+    fit <- e1071::svm(x, y, type = "nu-regression", kernel = opt$kernel,
+                     gamma = opt$gamma, cost = opt$SVM_cost, scale = FALSE)
+  if (model == "GBM") {
+    params <- utils::modifyList(list(objective = "regression", verbosity = -1L),
+                                if (is.null(opt$GBM_params)) list() else opt$GBM_params)
+    fit <- lightgbm::lgb.train(params = params, data = lightgbm::lgb.Dataset(x, label = y),
+                               nrounds = opt$GBM_rounds)
+  }
+  as.numeric(stats::predict(fit, new))
+}
+
+.pei_options <- function(model, structure, standardize, methods, ENalpha, SVM_cost,
+                         gamma, kernel, nIter, burnIn, thin, GBM_params, GBM_rounds) {
+  if (!methods %in% c("RM.G", "RM.E", "RM.GE")) stop("Unknown PEI methods")
+  model <- match.arg(model, c("rrBLUP", "GBLUP", "rrBLUPJ", "RRJ", "RR", "EN",
+                              "LASSO", "BA", "BB", "BC", "BL", "BRR", "RKHS",
+                              "MKRKHS", "SVM", "RF", "GBM", "LightGBM"))
+  if (model == "rrBLUPJ") model <- "rrBLUP"
+  if (model == "RRJ") model <- "RR"
+  if (model == "LightGBM") model <- "GBM"
+  if (!is.logical(standardize) || length(standardize) != 1L || is.na(standardize))
+    stop("standardize_E must be TRUE or FALSE")
+  list(model = model, block = match.arg(structure, c("block", "shared")) == "block",
+       standardize = standardize, ENalpha = ENalpha, SVM_cost = SVM_cost,
+       gamma = gamma, kernel = kernel, nIter = nIter, burnIn = burnIn,
+       thin = thin, GBM_params = GBM_params, GBM_rounds = GBM_rounds)
+}
+
+.pei_fit <- function(d, train, test, opt) {
+  tr <- which(train)
+  te <- which(test)
+  if (!length(tr) || !length(te) || any(train & test) || anyNA(d$Y[tr]))
+    stop("Need non-overlapping training and target cells, with observed training values")
+  idx <- .pei_index(d, train, opt$standardize)
+  # Interpret the environmental main effect in eq. 7 as beta_E * E.
+  # Affine reparameterization of X improves conditioning; E in H is raw by default.
+  X <- matrix(1, length(d$Y), 1L)
+  if (any(idx$z != 0)) X <- cbind(X, idx$z[d$col])
+  if (opt$model %in% c("rrBLUP", "GBLUP")) {
+    H <- 1 + tcrossprod(idx$E)
+    if (opt$block) H[row(H) != col(H)] <- 0
+    ans <- .pei_blup(d, tr, te, X, H, opt$block)
+  } else {
+    ans <- list(pred = .pei_other(d, tr, te, X, idx$E, opt$block, opt),
+                lambda = NA_real_)
+  }
+  if (length(ans$pred) != length(te) || any(!is.finite(ans$pred)))
+    stop("Invalid model predictions")
+  ans$info <- data.frame(idx$info, model = opt$model,
+                         structure = if (opt$block) "block" else "shared",
+                         n_train = length(tr), n_test = length(te), lambda = ans$lambda)
+  ans
+}
+
+.pei_cor <- function(y, pred) {
+  ok <- is.finite(y) & is.finite(pred)
+  if (sum(ok) < 2L || !diff(range(y[ok])) || !diff(range(pred[ok]))) return(NA_real_)
+  stats::cor(y[ok], pred[ok])
+}
+
+.pei_warn <- function(opt) {
+  if (opt$block && opt$model %in% c("rrBLUP", "GBLUP", "RR", "EN", "LASSO"))
+    warning("Eq. 16 has independent blocks. An unseen environment receives only ",
+            "the fixed mean; use pei_structure='shared' for a transferable extension.",
+            call. = FALSE)
+}
+
+.pei_cv <- function(d, opt, methods, fold, reshuffle) {
+  Y <- d$Y
+  nr <- nrow(Y)
+  nc <- ncol(Y)
+  known <- !is.na(Y)
+  if (any(!rowSums(known)) || any(!colSums(known)))
+    stop("Remove wholly missing lines/environments for CV; use MMPrdM to predict them")
+  by_line <- methods != "RM.E"
+  by_env <- methods != "RM.G"
+  if (by_env) .pei_warn(opt)
+  folds <- if (by_line) .pei_count(fold, "fold", 2L) else 1L
+  if (folds > nr) stop("fold exceeds number of lines")
+  nrep <- if (by_line) .pei_count(reshuffle, "reshuffle") else 1L
+  within <- matrix(NA_real_, nrep, nc, dimnames = list(NULL, colnames(Y)))
+  across <- numeric(nrep)
+  records <- vector("list", nrep)
+  log <- list()
+  for (r in seq_len(nrep)) {
+    group <- if (by_line) sample(rep_len(seq_len(folds), nr)) else rep(1L, nr)
+    pred <- matrix(NA_real_, nr, nc)
+    for (f in seq_len(folds)) {
+      held <- matrix(group == f, nr, nc)
+      for (k in if (by_env) seq_len(nc) else 0L) {
+        site <- if (by_env) col(Y) == k else matrix(TRUE, nr, nc)
+        test <- held & site & known
+        if (!any(test)) next
+        train <- known
+        if (by_line) train[held] <- FALSE
+        if (by_env) train[site] <- FALSE
+        fit <- .pei_fit(d, train, test, opt)
+        pred[test] <- fit$pred
+        log[[length(log) + 1L]] <- data.frame(rep_id = r, fold = f,
+          held_env = if (by_env) colnames(Y)[k] else NA_character_, fit$info)
+      }
+    }
+    if (anyNA(pred[known])) stop("Incomplete out-of-fold predictions")
+    within[r, ] <- vapply(seq_len(nc), function(j) .pei_cor(Y[, j], pred[, j]), numeric(1L))
+    across[r] <- .pei_cor(Y, pred)
+    records[[r]] <- data.frame(Obs = Y[known], Pre = pred[known],
+      col = grDevices::heat.colors(nc)[d$col[known]], Envs = colnames(Y)[d$col[known]],
+      line_code = rownames(Y)[d$row[known]], rep_id = r, fold = group[d$row[known]])
+  }
+  # Keep the original three positional results, including the last replicate.
+  list(outforfigure = records[[nrep]], r_within = within, r_across = across,
+       predictions = do.call(rbind, records), fits = do.call(rbind, log))
 }
