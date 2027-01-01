@@ -24,7 +24,11 @@ MMPrdM(
   burnIn = NULL,
   thin = NULL,
   GBM_params = NULL,
-  GBM_rounds = NULL
+  GBM_rounds = NULL,
+  pei_structure = "block",
+  searching_daps = NULL,
+  standardize_E = FALSE,
+  seed = NULL
 )
 }
 \arguments{
@@ -32,7 +36,7 @@ MMPrdM(
 
 \item{geno}{Matrix (n x m) of genotypes for the training population:
 n lines with m markers.
-Genotypes should be coded -1, 0, 1.
+PEI accepts -1/0/1 or 0/1/2 dosage.
 Missing data are not allowed.}
 
 \item{env}{Data.frame (j x l) of "environmental information", i.e.}
@@ -43,7 +47,7 @@ Missing data are not allowed.}
 obtained after stepwise correlation calculations, are referred to for more details:}
 
 \item{model}{The options for genomic breeding cross vadiation methods. The available options are:\if{html}{\out{<br>}}
-1.GBLUP: performs G-BLUP using a marker-based relationship matrix, implemented through BGLR R-library.\if{html}{\out{<br>}}
+1.GBLUP: performs G-BLUP using a marker-based relationship matrix, using dual REML for PEI.\if{html}{\out{<br>}}
 Equivalent to ridge regression (RR-BLUP) of marker effects.\if{html}{\out{<br>}}
 2.RR: ridge regression, using package glmnet.
 In theory, strictly equivalent to gblup.\if{html}{\out{<br>}}
@@ -115,6 +119,10 @@ linear, polynomial, radial basis, sigmoid.}
 See LightGBM documentation for details.}
 
 \item{GBM_rounds}{Number of training rounds for LightGBM.}
+\item{pei_structure}{For PEI, block follows equation 16. The shared extension transfers marker effects to new sites.}
+\item{searching_daps}{For daily weather data, search windows of at least seven days on training means up to this day. NULL uses a fixed environmental index.}
+\item{standardize_E}{Standardize the interaction index using training environments.}
+\item{seed}{Optional random seed for PEI.}
 }
 \value{
 The class MMPrdM returns a list containing:
@@ -128,6 +136,12 @@ The function supports various genomic prediction methods and models,
 providing flexibility in choosing the most suitable approach
 based on the data characteristics and user preferences.
 }
+\details{
+PEI uses unique line_code and env_code identifiers and one fixed environmental slope.
+rrBLUP and GBLUP use the same dual REML fit. rrBLUPJ and RRJ alias rrBLUP and RR.
+With block and independent marker effects, site holdout yields only a fixed mean.
+For PEI, supply NA for targets. The wide result retains known observations. The predictions attribute holds predictions only.
+}
 \examples{
 \donttest{
 env_trait<-env_trait_calculate(data=trait,trait="FTgdd",env="env_code")
@@ -137,9 +151,10 @@ c("line_code",as.character(geno$line_code))),]
 
 env_trait<-env_trait_calculate(trait,"FTgdd","env_code")
 envMeanPara<-EPM(data=env_trait,env_paras=PTT_PTR)
+pheno$PR12 <- NA_real_
 out<-MMPrdM(pheno=pheno,geno=geno,
 env=env_info,para=envMeanPara,
-model="rrBLUPJ",depend="PEI",
-Para_Name="PTT",reshuffle=2)
+model="rrBLUP",depend="PEI",
+Para_Name="PTT",standardize_E=TRUE,pei_structure="shared")
 }
 }
